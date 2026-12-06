@@ -1,0 +1,202 @@
+"""Offline tests against a fake Responses API server. No key or network needed."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from baton.agents import CommandAgent, GrokAgent
+from baton.flow import run_task, triage
+from baton.grok import BudgetExceeded, Grok, GrokError, Ledger, estimate_cost
+from baton.memory import Memory
+from baton.tasks import Queue, parse
+
+
+def response(text: str, input_tokens: int = 1000, output_tokens: int = 200) -> dict:
+    return {
+        "id": "resp-test",
+        "status": "completed",
+        "output": [{"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": text}]}],
+        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens,
+                  "total_tokens": input_tokens + output_tokens},
+    }
+
+
+class FakeGrok(BaseHTTPRequestHandler):
+    script: dict = {}
+    requests: list = []
+    fail_first: int = 0
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeGrok.requests.append(body)
+        if FakeGrok.fail_first:
+            FakeGrok.fail_first -= 1
+            self.send_response(429)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            self.wfile.write(b'{"error": {"message": "slow down"}}')
+            return
+        name = ((body.get("text") or {}).get("format") or {}).get("name", "plain")
+        queue = FakeGrok.script[name]
+        payload = queue.pop(0) if len(queue) > 1 else queue[0]
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        data = json.dumps(response(text)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+TRIAGE = {"title": "Compare two backup tools", "owner": "grok", "review": "blind",
+          "review_reason": "go/no-go choice", "acceptance": ["names a pick", "states the main risk"],
+          "memory": [{"key": "backups", "fact": "uses an external SSD for backups"}]}
+BLIND = {"recommendation": "Pick tool B", "deciding_points": ["restores are tested"],
+         "could_be_wrong_because": "pricing may have changed"}
+REVISE = {"verdict": "revise", "agreements": [], "summary": "misses restore testing",
+          "material_gaps": [{"point": "restore testing", "evidence": "acceptance check 2", "fix": "add it"}]}
+APPROVE = {"verdict": "approve", "agreements": ["pick B"], "summary": "meets checks", "material_gaps": []}
+
+
+class BatonTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), FakeGrok)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_port}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        FakeGrok.requests = []
+        FakeGrok.fail_first = 0
+        FakeGrok.script = {"triage": [TRIAGE], "blind_take": [BLIND], "review": [REVISE, APPROVE],
+                           "plain": ["draft one", "draft two"]}
+        self.ledger = Ledger(self.dir / "spend.json", 1.0)
+        self.grok = Grok("grok-4.7", self.ledger, api_key="test-key", base_url=self.url, retries=2)
+        self.queue = Queue(self.dir / "tasks")
+        self.memory = Memory(self.dir / "memory.md")
+        self.agents = {"grok": GrokAgent("grok", self.grok)}
+
+    def test_blind_take_is_logged_before_the_lead_answers(self):
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory)
+        log = self.queue.get(task.id).section("Work log")
+        self.assertLess(log.index("blind take"), log.index("lead, round 1"))
+        # The blind request must not contain any lead answer.
+        blind_request = next(r for r in FakeGrok.requests if r.get("text", {}).get("format", {}).get("name") == "blind_take")
+        self.assertNotIn("draft one", json.dumps(blind_request))
+        self.assertEqual(task.status, "done")
+        self.assertEqual(task.header["Rounds"], "2")
+        self.assertEqual(task.section("Result"), "draft two")
+        self.assertIn("restore testing", json.dumps(FakeGrok.requests[-2]))
+
+    def test_unresolved_review_goes_to_a_person(self):
+        FakeGrok.script["review"] = [REVISE]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory, max_rounds=2)
+        self.assertEqual(task.status, "needs-human")
+
+    def test_triage_records_memory_and_requests_are_not_stored(self):
+        triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        self.assertIn("backups", Memory(self.dir / "memory.md").facts)
+        self.assertTrue(all(r["store"] is False for r in FakeGrok.requests))
+
+    def test_unreviewed_task_ships_after_one_lead_round(self):
+        FakeGrok.script["triage"] = [dict(TRIAGE, review="none")]
+        task = triage("Summarize this changelog", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory)
+        self.assertEqual((task.status, task.header["Rounds"]), ("done", "1"))
+        self.assertEqual(len(FakeGrok.requests), 2)
+
+    def test_spend_cap_stops_calls_and_persists(self):
+        ledger = Ledger(self.dir / "cap.json", 0.001)
+        grok = Grok("grok-4.7", ledger, api_key="k", base_url=self.url)
+        grok.ask("x", "y")  # 1000 in + 200 out at grok-4.7 = $0.0032
+        with self.assertRaises(BudgetExceeded):
+            Grok("grok-4.7", Ledger(self.dir / "cap.json", 0.001), api_key="k", base_url=self.url).ask("x", "y")
+        self.assertEqual(len(FakeGrok.requests), 1)
+
+    def test_retries_rate_limits(self):
+        FakeGrok.fail_first = 2
+        self.assertEqual(self.grok.ask("x", "y").text, "draft one")
+
+    def test_missing_key_fails_before_any_request(self):
+        with self.assertRaises(GrokError):
+            Grok("grok-4.7", api_key="", base_url=self.url).ask("x", "y")
+        self.assertEqual(FakeGrok.requests, [])
+
+    def test_a_finished_task_is_not_run_again_from_a_stale_copy(self):
+        FakeGrok.script["triage"] = [dict(TRIAGE, review="none")]
+        stale = triage("Summarize this changelog", self.grok, self.agents, self.queue, self.memory)
+        run_task(self.queue.get(stale.id), self.queue, self.agents, self.grok, self.memory)
+        calls = len(FakeGrok.requests)
+        again = run_task(stale, self.queue, self.agents, self.grok, self.memory)  # second worker, old copy
+        self.assertEqual((again.status, len(FakeGrok.requests)), ("done", calls))
+
+    def test_malformed_task_file_is_skipped(self):
+        (self.dir / "tasks" / "t-broken.md").write_text("# no id here\n")
+        self.queue.create("Fine", "ask", "grok")
+        self.assertEqual([t.title for t in self.queue.all()], ["Fine"])
+
+    def test_failed_run_returns_task_to_open(self):
+        broken = {"grok": CommandAgent("grok", [sys.executable, "-c", "import sys; sys.exit(3)"])}
+        FakeGrok.script["triage"] = [dict(TRIAGE, review="none")]
+        task = triage("anything", self.grok, self.agents, self.queue, self.memory)
+        with self.assertRaises(RuntimeError):
+            run_task(task, self.queue, broken, self.grok, self.memory)
+        again = self.queue.get(task.id)
+        self.assertEqual(again.status, "open")
+        self.assertIn("Run failed", again.section("Work log"))
+        self.assertFalse((self.dir / "tasks" / f"{task.id}.lock").exists())
+
+
+class UnitTest(unittest.TestCase):
+    def test_cost_counts_reasoning_and_long_prompts(self):
+        usage = {"input_tokens": 32, "input_tokens_details": {"cached_tokens": 8}, "output_tokens": 9,
+                 "output_tokens_details": {"reasoning_tokens": 110}, "total_tokens": 151}
+        self.assertAlmostEqual(estimate_cost("grok-4.7", usage), (24 * 2 + 8 * 0.5 + 119 * 6) / 1e6)
+        self.assertAlmostEqual(estimate_cost("grok-4.7", {"input_tokens": 200_000}), 0.8)
+
+    def test_cost_prefers_the_api_reported_charge(self):
+        self.assertAlmostEqual(estimate_cost("grok-4.7", {"input_tokens": 10, "cost_in_usd_ticks": 123_000_000}), 0.0123)
+
+    def test_memory_newer_wins(self):
+        path = Path(tempfile.mkdtemp()) / "memory.md"
+        memory = Memory(path)
+        memory.remember("Editor", "uses vim", "2026-01-01")
+        self.assertFalse(memory.remember("editor", "uses nano", "2025-06-01"))
+        memory.remember("editor", "uses helix", "2026-03-01")
+        reloaded = Memory(path)
+        self.assertEqual(reloaded.facts["editor"], ("uses helix", "2026-03-01"))
+        self.assertEqual(reloaded.relevant("which editor do I use"), ["editor: uses helix (2026-03-01)"])
+
+    def test_task_file_round_trips(self):
+        queue = Queue(Path(tempfile.mkdtemp()))
+        task = queue.create("Title", "Do it.\n\n## not a header in prose", "grok", "none", ["one"])
+        task.log("me", "note")
+        queue.save(task)
+        again = queue.get(task.id)
+        self.assertEqual(again.render(), task.render())
+        self.assertTrue(queue.claim(again))
+        self.assertFalse(queue.claim(again))
+        queue.release(again)
+
+    def test_command_agent_reads_prompt_from_stdin(self):
+        agent = CommandAgent("echo", [sys.executable, "-c", "import sys; print(sys.stdin.read()[-5:])"])
+        self.assertEqual(agent.run("hello", instructions="x"), "hello")
+
+
+if __name__ == "__main__":
+    unittest.main()

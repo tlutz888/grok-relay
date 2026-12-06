@@ -1,0 +1,11 @@
+{
+  "model": "grok-4.7",
+  "critic_model": "grok-4.7",
+  "max_usd": 1.00,
+  "max_rounds": 2,
+  "agents": {
+    "grok": {"type": "grok", "about": "Grok via the API: research, writing, analysis"},
+    "claude": {"type": "command", "argv": ["claude", "-p"], "about": "Claude Code CLI: code changes in this repo"},
+    "codex": {"type": "command", "argv": ["codex", "exec", "-"], "about": "Codex CLI: code changes and tests"}
+  }
+}
