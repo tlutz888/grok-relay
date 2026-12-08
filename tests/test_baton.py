@@ -1,16 +1,19 @@
 """Offline tests against a fake Responses API server. No key or network needed."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from baton.agents import CommandAgent, GrokAgent
-from baton.flow import run_task, triage
+from baton.cli import main
+from baton.flow import BLIND_INSTRUCTIONS, COMPARE_INSTRUCTIONS, COMPARE_SCHEMA, run_task, triage
 from baton.grok import BudgetExceeded, Grok, GrokError, Ledger, estimate_cost
 from baton.memory import Memory
 from baton.tasks import Queue, parse
@@ -64,6 +67,10 @@ BLIND = {"recommendation": "Pick tool B", "deciding_points": ["restores are test
 REVISE = {"verdict": "revise", "agreements": [], "summary": "misses restore testing",
           "material_gaps": [{"point": "restore testing", "evidence": "acceptance check 2", "fix": "add it"}]}
 APPROVE = {"verdict": "approve", "agreements": ["pick B"], "summary": "meets checks", "material_gaps": []}
+RUBBER_STAMP = {
+    "verdict": "approve", "agreements": ["names a pick"], "summary": "looks acceptable",
+    "material_gaps": [{"point": "restore testing", "evidence": "no restore drill cited", "fix": "add a restore check"}],
+}
 
 
 class BatonTest(unittest.TestCase):
@@ -101,6 +108,27 @@ class BatonTest(unittest.TestCase):
         self.assertEqual(task.header["Rounds"], "2")
         self.assertEqual(task.section("Result"), "draft two")
         self.assertIn("restore testing", json.dumps(FakeGrok.requests[-2]))
+
+    def test_approve_with_material_gaps_is_downgraded_to_revise(self):
+        FakeGrok.script["review"] = [RUBBER_STAMP, APPROVE]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory)
+        log = task.section("Work log")
+        self.assertIn("Downgraded approve to revise", log)
+        self.assertEqual(log.count("Downgraded approve to revise"), 1)
+        self.assertEqual((task.status, task.header["Rounds"]), ("done", "2"))
+        leads = _plain_user_text()
+        self.assertEqual(len(leads), 2)
+        self.assertIn("add a restore check", leads[1])
+
+    def test_approve_with_material_gaps_on_the_last_round_needs_a_person(self):
+        FakeGrok.script["review"] = [RUBBER_STAMP]
+        FakeGrok.script["plain"] = ["only draft"]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory, max_rounds=1)
+        self.assertEqual(task.status, "needs-human")
+        self.assertIn("Downgraded approve to revise", task.section("Work log"))
+        self.assertEqual(len(_plain_user_text()), 1)
 
     def test_unresolved_review_goes_to_a_person(self):
         FakeGrok.script["review"] = [REVISE]
@@ -196,6 +224,87 @@ class UnitTest(unittest.TestCase):
     def test_command_agent_reads_prompt_from_stdin(self):
         agent = CommandAgent("echo", [sys.executable, "-c", "import sys; print(sys.stdin.read()[-5:])"])
         self.assertEqual(agent.run("hello", instructions="x"), "hello")
+
+    def test_review_prompts_keep_the_premise_bar_and_schema(self):
+        self.assertIn("waiting", BLIND_INSTRUCTIONS)
+        self.assertIn("hypotheses", BLIND_INSTRUCTIONS)
+        self.assertIn("material gap", COMPARE_INSTRUCTIONS)
+        self.assertIn("dominance", COMPARE_INSTRUCTIONS)
+        self.assertEqual(COMPARE_SCHEMA["required"], ["verdict", "agreements", "material_gaps", "summary"])
+        self.assertNotIn("premise_verdict", COMPARE_SCHEMA["properties"])
+
+
+def _plain_user_text() -> list:
+    prompts = []
+    for body in FakeGrok.requests:
+        name = ((body.get("text") or {}).get("format") or {}).get("name", "plain")
+        if name != "plain":
+            continue
+        prompts.append("\n".join(item.get("content", "") for item in body["input"] if item.get("role") == "user"))
+    return prompts
+
+
+class DoctorTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+
+    def write_config(self, agents=None):
+        body = {
+            "max_usd": 1.0,
+            "max_rounds": 2,
+            "agents": agents if agents is not None else {
+                "grok": {"type": "grok", "about": "research and writing"},
+            },
+        }
+        (self.root / "baton.json").write_text(json.dumps(body) + "\n")
+
+    def run_doctor(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["--root", str(self.root), "doctor"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_doctor_healthy_project(self):
+        self.write_config(agents={
+            "grok": {"type": "grok", "about": "research and writing"},
+            "local": {"type": "command", "argv": [sys.executable, "-c"], "about": "local python"},
+        })
+        state = self.root / ".baton"
+        state.mkdir()
+        (state / "spend.json").write_text(json.dumps({"spent_usd": 0.25, "calls": 4}) + "\n")
+        Queue(state / "tasks").create("Compare backup windows", "Pick a window for a nightly job.", "grok")
+        code, out, err = self.run_doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("baton doctor: ok", out)
+        self.assertIn("$0.2500 of $1.00 ($0.7500 remaining)", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_doctor_missing_command_binary(self):
+        self.write_config(agents={
+            "grok": {"type": "grok", "about": "research and writing"},
+            "ghost": {"type": "command", "argv": ["baton-doctor-missing-bin"], "about": "missing CLI"},
+        })
+        code, out, err = self.run_doctor()
+        self.assertEqual(code, 1)
+        self.assertIn("baton-doctor-missing-bin", err)
+        self.assertIn("not found on PATH", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Traceback", out)
+
+    def test_doctor_malformed_task_file(self):
+        self.write_config()
+        tasks = self.root / ".baton" / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t-broken.md").write_text("this is not a task file\n")
+        (tasks / "t-ok.md").write_text(Queue(tasks).create("Fine", "ask", "grok").render())
+        code, out, err = self.run_doctor()
+        self.assertEqual(code, 1)
+        self.assertIn("t-broken.md", err)
+        self.assertIn("first line must be '# <title>'", err)
+        self.assertNotIn("t-ok.md", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Traceback", out)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from .agents import build_agents
 from .flow import run_task, triage
 from .grok import DEFAULT_MODEL, Grok, GrokError, Ledger
 from .memory import Memory
-from .tasks import Queue
+from .tasks import Queue, parse
 
 DEFAULT_CONFIG = {
     "model": DEFAULT_MODEL,
@@ -35,6 +36,113 @@ def load(root: Path):
     return config, Queue(state / "tasks"), Memory(state / "memory.md"), grok, critic, agents, about, ledger
 
 
+def _usd(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value)
+
+
+def _rounds(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 1:
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 1:
+        return int(value)
+    return None
+
+
+def doctor(root: Path) -> int:
+    """Preflight with no API calls. Prints spend, and returns 1 when a check fails."""
+    issues = []
+    config_path = root / "baton.json"
+    limit = None
+    if not config_path.is_file():
+        issues.append("baton.json is missing; run: python3 -m baton init")
+    else:
+        config = None
+        try:
+            config = json.loads(config_path.read_text())
+        except json.JSONDecodeError as exc:
+            issues.append(f"baton.json is not valid JSON: {exc.msg}")
+        except (OSError, UnicodeError) as exc:
+            issues.append(f"baton.json is unreadable: {exc}")
+        else:
+            if not isinstance(config, dict):
+                issues.append("baton.json must be a JSON object")
+                config = None
+        if isinstance(config, dict):
+            limit = _usd(config.get("max_usd"))
+            if limit is None:
+                issues.append(f"baton.json: max_usd must be > 0 (got {config.get('max_usd')!r})")
+            if _rounds(config.get("max_rounds")) is None:
+                issues.append(
+                    f"baton.json: max_rounds must be an integer >= 1 (got {config.get('max_rounds')!r})"
+                )
+            _check_agents(config.get("agents"), issues)
+    _check_tasks(root / ".baton" / "tasks", issues)
+    _report_spend(root / ".baton" / "spend.json", limit, issues)
+    if issues:
+        for item in issues:
+            print(f"baton doctor: {item}", file=sys.stderr)
+        return 1
+    print("baton doctor: ok")
+    return 0
+
+
+def _check_agents(agents, issues) -> None:
+    if not isinstance(agents, dict) or not agents:
+        issues.append("baton.json: agents must be a non-empty object of agent specs")
+        return
+    for name, spec in agents.items():
+        if not isinstance(spec, dict) or not spec:
+            issues.append(f"agent {name!r}: spec must be a non-empty object")
+            continue
+        kind = spec.get("type", "grok")
+        if kind == "grok":
+            continue
+        if kind != "command":
+            issues.append(f"agent {name!r}: unknown type {kind!r}")
+            continue
+        argv = spec.get("argv")
+        if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or not argv[0].strip():
+            issues.append(f"agent {name!r}: command argv must start with a binary name")
+            continue
+        binary = argv[0]
+        if shutil.which(binary) is None:
+            issues.append(f"agent {name!r}: binary {binary!r} not found on PATH")
+
+
+def _check_tasks(folder: Path, issues) -> None:
+    if not folder.is_dir():
+        return
+    for path in sorted(folder.glob("t-*.md")):
+        try:
+            parse(path.read_text(), path)
+        except Exception as exc:
+            detail = str(exc)
+            prefix = f"{path}: "
+            if detail.startswith(prefix):
+                detail = detail[len(prefix):]
+            issues.append(f"{path.name}: {detail}")
+
+
+def _report_spend(path: Path, limit, issues) -> None:
+    spent = 0.0
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("expected an object")
+            spent = float(data.get("spent_usd", 0.0))
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            issues.append(f"spend.json is unreadable: {exc}")
+            return
+    if limit is None:
+        return
+    print(f"spend: ${spent:.4f} of ${limit:.2f} (${limit - spent:.4f} remaining)")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="baton", description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="project folder (default: current)")
@@ -51,8 +159,12 @@ def main(argv=None) -> int:
     remember.add_argument("key")
     remember.add_argument("fact")
     sub.add_parser("spend", help="show spend against the cap")
+    sub.add_parser("doctor", help="check config, binaries, task files, and spend (no API calls)")
     args = parser.parse_args(argv)
     root = args.root.resolve()
+
+    if args.command == "doctor":
+        return doctor(root)
 
     if args.command == "init":
         path = root / "baton.json"

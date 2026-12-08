@@ -26,8 +26,10 @@ TRIAGE_INSTRUCTIONS = (
 
 BLIND_INSTRUCTIONS = (
     "You are the reviewer on this task, but the lead has not answered yet. Write your own "
-    "short answer first, so your review is not anchored on the lead's framing. Give a "
-    "clear recommendation and the few points that decide it, including the strongest "
+    "short answer first, so your review is not anchored on the lead's framing. Check whether "
+    "waiting, skipping, or a simpler or free option dominates the proposed action. Treat "
+    "tentative requester hunches ('maybe we should...') as hypotheses to test, not orders. "
+    "Give a clear recommendation and the few points that decide it, including the strongest "
     "reason it could be wrong."
 )
 
@@ -35,8 +37,10 @@ COMPARE_INSTRUCTIONS = (
     "You are the reviewer. Earlier, before seeing the lead's answer, you wrote your own. "
     "Compare the two against the task and its acceptance checks. Judge on the merits: "
     "keep your view where the lead missed something material, and drop it where the "
-    "lead is right. Approve only if the lead's answer meets every acceptance check and "
-    "no material point from either answer is unresolved."
+    "lead is right. Do not approve while any material gap, or any unresolved premise or "
+    "dominance objection, still stands: list each one in material_gaps and return revise. "
+    "Approve only if the lead's answer meets every acceptance check and no material point "
+    "from either answer is unresolved."
 )
 
 BLIND_SCHEMA = {
@@ -123,7 +127,10 @@ def task_prompt(task: Task, memory: Memory) -> str:
 
 def run_task(task: Task, queue: Queue, agents: Dict[str, Agent], critic: Grok, memory: Memory,
              max_rounds: int = 2) -> Task:
-    """Lead does the work; on reviewed tasks the critic answers blind, then compares."""
+    """Lead does the work; on reviewed tasks the critic answers blind, then compares.
+
+    Approve with a non-empty material_gaps list is stored and treated as revise.
+    """
     if not queue.claim(task):
         return task
     try:
@@ -157,8 +164,15 @@ def run_task(task: Task, queue: Queue, agents: Dict[str, Agent], critic: Grok, m
                 break
             compare_prompt = (f"{base}\n\nYour earlier answer, written blind:\n{json.dumps(blind, indent=1)}"
                               f"\n\nLead's answer:\n{answer}")
-            verdict = critic.ask(COMPARE_INSTRUCTIONS, compare_prompt, COMPARE_SCHEMA, "review").data
-            task.log("grok (review)", _review_text(verdict))
+            raw = critic.ask(COMPARE_INSTRUCTIONS, compare_prompt, COMPARE_SCHEMA, "review").data
+            verdict = _enforce_no_rubber_stamp(raw)
+            task.log("grok (review)", _review_text(raw))
+            if verdict is not raw:
+                task.log(
+                    "baton",
+                    "Downgraded approve to revise: material_gaps is non-empty, "
+                    "so a reviewer cannot rubber-stamp past its own objection.",
+                )
             queue.save(task)
             if verdict["verdict"] == "approve":
                 break
@@ -179,6 +193,16 @@ def run_task(task: Task, queue: Queue, agents: Dict[str, Agent], critic: Grok, m
         raise
     finally:
         queue.release(task)
+
+
+def _enforce_no_rubber_stamp(verdict: dict) -> dict:
+    """An approve that still lists material gaps is a revise. The reviewer cannot waive it."""
+    gaps = verdict.get("material_gaps") or []
+    if verdict.get("verdict") == "approve" and isinstance(gaps, list) and gaps:
+        enforced = dict(verdict)
+        enforced["verdict"] = "revise"
+        return enforced
+    return verdict
 
 
 def _bullets(blind: dict) -> str:

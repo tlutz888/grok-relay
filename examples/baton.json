@@ -6,6 +6,7 @@
   "agents": {
     "grok": {"type": "grok", "about": "Grok via the API: research, writing, analysis"},
     "claude": {"type": "command", "argv": ["claude", "-p"], "about": "Claude Code CLI: code changes in this repo"},
-    "codex": {"type": "command", "argv": ["codex", "exec", "-"], "about": "Codex CLI: code changes and tests"}
+    "codex": {"type": "command", "argv": ["codex", "exec", "-"], "about": "Codex CLI: code changes and tests"},
+    "grok_cli": {"type": "command", "argv": ["grok", "--no-memory", "-p"], "about": "Grok Build CLI: local code edits and test runs"}
   }
 }
