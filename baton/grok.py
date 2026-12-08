@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import socket
 import time
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 API_BASE = "https://api.x.ai/v1"
 DEFAULT_MODEL = "grok-4.7"
@@ -61,6 +62,33 @@ def estimate_cost(model: str, usage: dict) -> float:
     return scale * (fresh * price_in + cached * price_cached + billed_out * price_out) / 1_000_000
 
 
+def amount(value: Any) -> Optional[float]:
+    """A JSON number as a finite float, or None (bools, text, NaN, infinities, huge integers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def read_ledger(path: Path) -> Tuple[float, int]:
+    """(spent_usd, calls) from a ledger file; a total that can't be trusted is an error, not zero."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise BudgetExceeded(f"{path.name} is unreadable ({exc}); fix it before making more calls") from None
+    if not isinstance(data, dict):
+        raise BudgetExceeded(f"{path.name} must hold a JSON object with spent_usd")
+    spent, calls = data.get("spent_usd", 0.0), data.get("calls", 0)
+    if amount(spent) is None or spent < 0:
+        raise BudgetExceeded(f"{path.name}: spent_usd must be a finite number >= 0 (got {spent!r})")
+    if isinstance(calls, bool) or not isinstance(calls, int) or calls < 0:
+        raise BudgetExceeded(f"{path.name}: calls must be a whole number >= 0 (got {calls!r})")
+    return float(spent), calls
+
+
 class Ledger:
     """Running spend total stored on disk so the cap holds across runs."""
 
@@ -70,13 +98,14 @@ class Ledger:
         self.spent_usd = 0.0
         self.calls = 0
         if path and path.exists():
-            data = json.loads(path.read_text())
-            self.spent_usd = float(data.get("spent_usd", 0.0))
-            self.calls = int(data.get("calls", 0))
+            self.spent_usd, self.calls = read_ledger(path)
 
     def check(self) -> None:
         if self.path and self.path.exists():
-            self.spent_usd = float(json.loads(self.path.read_text()).get("spent_usd", 0.0))
+            self.spent_usd, self.calls = read_ledger(self.path)
+        # NaN compares false against everything, so an unchecked NaN cap would never be reached.
+        if amount(self.limit_usd) is None:
+            raise BudgetExceeded(f"max_usd must be a finite number (got {self.limit_usd!r})")
         if self.spent_usd >= self.limit_usd:
             raise BudgetExceeded(
                 f"spend cap reached: ${self.spent_usd:.4f} of ${self.limit_usd:.2f}; "
@@ -92,9 +121,9 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path.with_suffix(".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            data = json.loads(self.path.read_text()) if self.path.exists() else {}
-            self.spent_usd = float(data.get("spent_usd", 0.0)) + cost
-            self.calls = int(data.get("calls", 0)) + 1
+            spent, calls = read_ledger(self.path) if self.path.exists() else (0.0, 0)
+            self.spent_usd = spent + cost
+            self.calls = calls + 1
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"spent_usd": round(self.spent_usd, 6), "calls": self.calls}))
             os.replace(tmp, self.path)

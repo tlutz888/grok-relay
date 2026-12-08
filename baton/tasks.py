@@ -5,11 +5,11 @@ tools it already has, and git gives you history for free.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import secrets
 import sys
-import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +17,6 @@ from typing import Dict, List, Optional
 
 STATUSES = ("open", "working", "done", "needs-human")
 HEADER_ORDER = ("Status", "Id", "Owner", "Review", "Created", "Rounds")
-LOCK_STALE_SECONDS = 30 * 60
 
 
 def now() -> str:
@@ -103,6 +102,7 @@ class Queue:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._locks: Dict[str, int] = {}
 
     def create(self, title: str, ask: str, owner: str, review: str = "none",
                acceptance: Optional[List[str]] = None) -> Task:
@@ -137,18 +137,45 @@ class Queue:
         return tasks
 
     def claim(self, task: Task) -> bool:
-        """Take an exclusive lock; callers re-read the task after claiming it."""
+        """Take an exclusive lock; callers re-read the task after claiming it.
+
+        The lock is an flock on the task's .lock file, so it holds for as long as
+        this process runs and the OS drops it the moment the process dies.
+        """
         lock = self.root / f"{task.id}.lock"
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if time.time() - lock.stat().st_mtime < LOCK_STALE_SECONDS:
+        while True:
+            fd = os.open(lock, os.O_CREAT | os.O_RDONLY, 0o644)  # flock needs no write access
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
                 return False
-            lock.unlink(missing_ok=True)
-            return self.claim(task)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(str(os.getpid()))
-        return True
+            try:
+                same_file = os.stat(lock).st_ino == os.fstat(fd).st_ino
+            except FileNotFoundError:
+                same_file = False
+            if same_file:  # not a file another worker unlinked while we waited
+                self._locks[task.id] = fd
+                return True
+            os.close(fd)
 
     def release(self, task: Task) -> None:
-        (self.root / f"{task.id}.lock").unlink(missing_ok=True)
+        fd = self._locks.pop(task.id, None)
+        if fd is not None:
+            (self.root / f"{task.id}.lock").unlink(missing_ok=True)
+            os.close(fd)
+
+
+def lock_held(lock: Path) -> bool:
+    """True while some process holds the task lock. Probing takes and drops it at once."""
+    try:
+        fd = os.open(lock, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False

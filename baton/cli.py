@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
+from typing import List
 
 from .agents import build_agents
 from .flow import run_task, triage
-from .grok import DEFAULT_MODEL, Grok, GrokError, Ledger
+from .grok import DEFAULT_MODEL, Grok, GrokError, Ledger, amount, read_ledger
 from .memory import Memory
-from .tasks import Queue, parse
+from .tasks import STATUSES, Queue, lock_held, parse
 
 DEFAULT_CONFIG = {
     "model": DEFAULT_MODEL,
@@ -22,11 +24,65 @@ DEFAULT_CONFIG = {
 }
 
 
-def load(root: Path):
-    config_path = root / "baton.json"
+class ConfigError(ValueError):
+    pass
+
+
+def read_config(root: Path) -> dict:
+    """baton.json laid over the defaults. load() and doctor() check the same merged config."""
     config = dict(DEFAULT_CONFIG)
-    if config_path.exists():
-        config.update(json.loads(config_path.read_text()))
+    path = root / "baton.json"
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"baton.json is unreadable: {exc}") from None
+        if not isinstance(data, dict):
+            raise ConfigError("baton.json must be a JSON object")
+        config.update(data)
+    return config
+
+
+def config_issues(config: dict, check_programs: bool = False) -> List[str]:
+    issues = []
+    if _positive(config.get("max_usd")) is None:
+        issues.append(f"baton.json: max_usd must be a finite number above 0 (got {config.get('max_usd')!r})")
+    if _rounds(config.get("max_rounds")) is None:
+        issues.append(f"baton.json: max_rounds must be a whole number >= 1 (got {config.get('max_rounds')!r})")
+    for key in ("model", "critic_model"):
+        if not isinstance(config.get(key), str) or not config[key].strip():
+            issues.append(f"baton.json: {key} must be a model name (got {config.get(key)!r})")
+    agents = config.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        return issues + ["baton.json: agents must be a non-empty object of agent specs"]
+    for name, spec in agents.items():
+        where = f"agent {name!r}"
+        if not isinstance(spec, dict):
+            issues.append(f"{where}: spec must be an object")
+            continue
+        kind = spec.get("type", "grok")
+        if kind == "grok":
+            continue
+        if kind != "command":
+            issues.append(f"{where}: unknown type {kind!r}")
+            continue
+        argv = spec.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv) \
+                or not argv[0].strip():
+            issues.append(f"{where}: argv must be a list of strings that starts with the program")
+            continue
+        if "timeout" in spec and _positive(spec["timeout"]) is None:
+            issues.append(f"{where}: timeout must be seconds above 0 (got {spec['timeout']!r})")
+        if check_programs and shutil.which(argv[0]) is None:
+            issues.append(f"{where}: program {argv[0]!r} not found on PATH")
+    return issues
+
+
+def load(root: Path):
+    config = read_config(root)
+    issues = config_issues(config)
+    if issues:
+        raise ConfigError("; ".join(issues))
     state = root / ".baton"
     ledger = Ledger(state / "spend.json", float(config["max_usd"]))
     grok = Grok(config["model"], ledger)
@@ -36,10 +92,10 @@ def load(root: Path):
     return config, Queue(state / "tasks"), Memory(state / "memory.md"), grok, critic, agents, about, ledger
 
 
-def _usd(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        return None
-    return float(value)
+def _positive(value):
+    """A finite number above 0, or None."""
+    number = amount(value)
+    return number if number is not None and number > 0 else None
 
 
 def _rounds(value):
@@ -54,34 +110,21 @@ def _rounds(value):
 
 def doctor(root: Path) -> int:
     """Preflight with no API calls. Prints spend, and returns 1 when a check fails."""
-    issues = []
-    config_path = root / "baton.json"
+    issues: List[str] = []
     limit = None
-    if not config_path.is_file():
-        issues.append("baton.json is missing; run: python3 -m baton init")
+    if not (root / "baton.json").exists():
+        print(f"baton doctor: no baton.json in {root}; using the defaults")
+    try:
+        config = read_config(root)
+    except ConfigError as exc:
+        issues.append(str(exc))
     else:
-        config = None
-        try:
-            config = json.loads(config_path.read_text())
-        except json.JSONDecodeError as exc:
-            issues.append(f"baton.json is not valid JSON: {exc.msg}")
-        except (OSError, UnicodeError) as exc:
-            issues.append(f"baton.json is unreadable: {exc}")
-        else:
-            if not isinstance(config, dict):
-                issues.append("baton.json must be a JSON object")
-                config = None
-        if isinstance(config, dict):
-            limit = _usd(config.get("max_usd"))
-            if limit is None:
-                issues.append(f"baton.json: max_usd must be > 0 (got {config.get('max_usd')!r})")
-            if _rounds(config.get("max_rounds")) is None:
-                issues.append(
-                    f"baton.json: max_rounds must be an integer >= 1 (got {config.get('max_rounds')!r})"
-                )
-            _check_agents(config.get("agents"), issues)
-    _check_tasks(root / ".baton" / "tasks", issues)
-    _report_spend(root / ".baton" / "spend.json", limit, issues)
+        issues += config_issues(config, check_programs=True)
+        limit = _positive(config.get("max_usd"))
+    if not os.environ.get("XAI_API_KEY", "").strip():
+        issues.append("XAI_API_KEY is not set; add and run need it")
+    issues += _task_issues(root / ".baton" / "tasks")
+    issues += _spend_issues(root / ".baton" / "spend.json", limit)
     if issues:
         for item in issues:
             print(f"baton doctor: {item}", file=sys.stderr)
@@ -90,57 +133,42 @@ def doctor(root: Path) -> int:
     return 0
 
 
-def _check_agents(agents, issues) -> None:
-    if not isinstance(agents, dict) or not agents:
-        issues.append("baton.json: agents must be a non-empty object of agent specs")
-        return
-    for name, spec in agents.items():
-        if not isinstance(spec, dict) or not spec:
-            issues.append(f"agent {name!r}: spec must be a non-empty object")
-            continue
-        kind = spec.get("type", "grok")
-        if kind == "grok":
-            continue
-        if kind != "command":
-            issues.append(f"agent {name!r}: unknown type {kind!r}")
-            continue
-        argv = spec.get("argv")
-        if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or not argv[0].strip():
-            issues.append(f"agent {name!r}: command argv must start with a binary name")
-            continue
-        binary = argv[0]
-        if shutil.which(binary) is None:
-            issues.append(f"agent {name!r}: binary {binary!r} not found on PATH")
-
-
-def _check_tasks(folder: Path, issues) -> None:
+def _task_issues(folder: Path) -> List[str]:
     if not folder.is_dir():
-        return
-    for path in sorted(folder.glob("t-*.md")):
+        return []
+    issues = []
+    for path in sorted(folder.glob("*.md")):
+        if not path.name.startswith("t-"):
+            print(f"baton doctor: ignoring {path.name}; task files are named t-*.md")
+            continue
         try:
-            parse(path.read_text(), path)
-        except Exception as exc:
-            detail = str(exc)
-            prefix = f"{path}: "
-            if detail.startswith(prefix):
-                detail = detail[len(prefix):]
-            issues.append(f"{path.name}: {detail}")
+            task = parse(path.read_text(), path)
+        except (OSError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
+            issues.append(f"{path.name}: {str(exc).replace(f'{path}: ', '', 1)}")
+            continue
+        if task.id != path.stem:
+            issues.append(f"{path.name}: Id is {task.id!r}; it must match the file name")
+        elif task.status not in STATUSES:
+            issues.append(f"{path.name}: unknown Status {task.status!r}")
+        elif task.status == "working" and not lock_held(folder / f"{task.id}.lock"):
+            issues.append(f"{path.name}: Status is working but no run holds it; set Status: open to retry")
+    return issues
 
 
-def _report_spend(path: Path, limit, issues) -> None:
+def _spend_issues(path: Path, limit) -> List[str]:
     spent = 0.0
     if path.exists():
         try:
-            data = json.loads(path.read_text())
-            if not isinstance(data, dict):
-                raise ValueError("expected an object")
-            spent = float(data.get("spent_usd", 0.0))
-        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            issues.append(f"spend.json is unreadable: {exc}")
-            return
+            spent, _ = read_ledger(path)
+        except GrokError as exc:
+            return [str(exc)]
     if limit is None:
-        return
+        return []
+    if spent >= limit:
+        print(f"spend: ${spent:.4f} of ${limit:.2f} (cap reached)")
+        return ["spend cap reached; raise max_usd in baton.json to make more calls"]
     print(f"spend: ${spent:.4f} of ${limit:.2f} (${limit - spent:.4f} remaining)")
+    return []
 
 
 def main(argv=None) -> int:
@@ -176,7 +204,11 @@ def main(argv=None) -> int:
         print(f"wrote {path}")
         return 0
 
-    config, queue, memory, grok, critic, agents, about, ledger = load(root)
+    try:
+        config, queue, memory, grok, critic, agents, about, ledger = load(root)
+    except (ConfigError, GrokError) as exc:
+        print(f"baton: {exc}", file=sys.stderr)
+        return 2
     try:
         if args.command == "add":
             task = triage(args.request, grok, agents, queue, memory, about)

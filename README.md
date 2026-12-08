@@ -2,7 +2,7 @@
 
 A small, file-based hand-off queue for AI agents. Grok triages each request into a task, picks an agent to lead it, and reviews the result **blind-first**: the reviewer writes its own answer before the lead's answer exists, then compares the two.
 
-It's about 900 lines of standard-library Python, with no dependencies and no server. The queue is a folder of Markdown files that any agent or person can read and edit.
+It's about 1,000 lines of standard-library Python, with no dependencies and no server. The queue is a folder of Markdown files that any agent or person can read and edit.
 
 ## Why
 
@@ -29,7 +29,7 @@ request ──► Grok triage (structured output)
                                                              └► needs-human
 ```
 
-Grok calls use the [Responses API](https://docs.grok.com/developers/rest-api-reference/inference/responses) with JSON-schema structured outputs for triage and review, and `store: false`, so prompts aren't retained for later retrieval. Command-line agents get the prompt on stdin, so it never shows up in the process list. Workers take a lock file per task and re-read the task after locking, so two `baton run` processes never run the same task.
+Grok calls use the [Responses API](https://docs.grok.com/developers/rest-api-reference/inference/responses) with JSON-schema structured outputs for triage and review, and `store: false`, so prompts aren't retained for later retrieval. Command-line agents get the prompt on stdin, so it never shows up in the process list. Workers take a lock file per task and re-read the task after locking, so two `baton run` processes never run the same task. The lock is an OS file lock (`flock`), so a long run keeps it and the OS frees it the moment a run is killed.
 
 ## Quick start
 
@@ -47,24 +47,24 @@ python3 -m baton spend
 
 `examples/demo.sh` does the same in a temporary folder and saves the finished task file to `examples/sample-run.md`.
 
-`doctor` checks that `baton.json` is valid (JSON object, non-empty agent specs, `max_usd` > 0, `max_rounds` >= 1), that each command agent's binary is on `PATH`, and that files in `.baton/tasks/` parse. It prints spent dollars against the cap, makes no API calls, and exits 1 when a check fails. `add` makes one Grok call (triage). `run` makes one call per lead answer on an unreviewed task. A reviewed task makes up to five calls with the default two rounds: a blind take, then a lead answer and a comparison per round. `list`, `show`, `spend`, and `remember` make no calls. Use `--root <folder>` to keep the queue somewhere other than the current folder.
+`doctor` checks `baton.json` over the same defaults that `run` uses, with the same rules, so a value that would break a run or switch off the spend cap (such as `NaN`) fails both. It also checks that each command agent's program is on `PATH`, that `XAI_API_KEY` is set, that each task file parses and matches its name, that no task is stuck in `working` after its run died, and that `spend.json` holds a valid total under the cap. It makes no API calls and exits 1 when a check fails. `add` makes one Grok call (triage). `run` makes one call per lead answer on an unreviewed task. A reviewed task makes up to five calls with the default two rounds: a blind take, then a lead answer and a comparison per round. `list`, `show`, `spend`, and `remember` make no calls. Use `--root <folder>` to keep the queue somewhere other than the current folder.
 
 To add other agents, list them in `baton.json` (see `examples/baton.json`):
 
 ```json
 "agents": {
-  "grok":   {"type": "grok", "about": "Grok via the API: research, writing, analysis"},
+  "grok":     {"type": "grok", "about": "Grok via the API: research, writing, analysis"},
   "claude":   {"type": "command", "argv": ["claude", "-p"], "about": "Claude Code CLI: code changes"},
   "codex":    {"type": "command", "argv": ["codex", "exec", "-"], "about": "Codex CLI: code and tests"},
   "grok_cli": {"type": "command", "argv": ["grok", "--no-memory", "-p"], "about": "Grok Build CLI: local code edits and test runs"}
 }
 ```
 
-Triage picks the owner from these descriptions. Grok always does the triage and review. `grok_cli` is the Grok Build CLI for local code edits and test runs, next to `claude` and `codex`.
+Triage picks the owner from these descriptions. Grok always does the triage and review. Each of these CLIs reads the prompt from stdin when it's given no prompt words (`-p` for `claude` and `grok`, `-` for `codex exec`). An optional `"timeout"` sets the seconds a command agent may run (default 1800).
 
 ## Cost control
 
-Each call's cost comes from the API's own `usage.cost_in_usd_ticks`. If that field is missing, the cost is computed from token counts at the list prices in `baton/grok.py`, counting reasoning tokens as output and doubling for prompts over 200k tokens. Costs go into a ledger in `.baton/spend.json`, updated under a file lock so concurrent workers don't lose spend. Once the total reaches `max_usd`, later calls are refused until you raise the cap. The check runs before each call, so the last call can go past the cap by its own cost. Visible output is limited to 8,000 tokens per call; reasoning tokens aren't covered by that limit.
+Each call's cost comes from the API's own `usage.cost_in_usd_ticks`. If that field is missing, the cost is computed from token counts at the list prices in `baton/grok.py`, counting reasoning tokens as output and doubling for prompts over 200k tokens. Costs go into a ledger in `.baton/spend.json`, updated under a file lock so concurrent workers don't lose spend. Once the total reaches `max_usd`, later calls are refused until you raise the cap. A cap or total that isn't a finite, non-negative number (`NaN`, for example) also refuses calls instead of switching the cap off. The check runs before each call, so the last call can go past the cap by its own cost. Visible output is limited to 8,000 tokens per call; reasoning tokens aren't covered by that limit.
 
 ## Tests
 
@@ -72,13 +72,14 @@ Each call's cost comes from the API's own `usage.cost_in_usd_ticks`. If that fie
 python3 -m unittest discover -s tests -v
 ```
 
-The tests run against a local fake of the Responses API, so they need no key and no network. They check that the blind take is logged before the lead answers and that the blind request never contains the lead's draft. They also cover review rounds and hand-off to a person, an approve that still lists material gaps (downgraded to revise, then another round or a hand-off on the last round), a second worker holding a stale copy of a finished task, the spend cap persisting across runs, retry on rate limits, skipping a malformed task file, task files round-tripping, and newest-wins memory. `baton doctor` is checked on a healthy project, a missing command binary, and a malformed task file.
+The tests run against a local fake of the Responses API, so they need no key and no network. They check that the blind take is logged before the lead answers and that the blind request never contains the lead's draft. They also cover review rounds and hand-off to a person, an approve that still lists material gaps (downgraded to revise, then another round or a hand-off on the last round), review replies with gaps given as plain text or left blank, a second worker holding a stale copy of a finished task, a live run keeping its lock while a killed one frees it, the spend cap persisting across runs and refusing `NaN` or negative values, retry on rate limits, skipping a malformed task file, task files round-tripping, and newest-wins memory. `baton doctor` is checked on a healthy project, the defaults `run` uses, config values that would break a run or the cap, a bad spend ledger, a missing command program, and task files a run would skip or crash on.
 
 ## Limits
 
-- One machine and one queue folder (macOS or Linux). Locking uses lock files, not a database.
+- One machine and one queue folder (macOS or Linux). Locking uses `flock` on local lock files, not a database.
 - Memory matching is word overlap, not embeddings. It's simple and predictable, and it misses synonyms.
-- Command agents run with whatever permissions their own CLI gives them. Configure those CLIs carefully before adding them.
+- Command agents run with whatever permissions their own CLI gives them, and with no terminal attached they can't stop to ask before editing a file. Put the CLI's own permission flags in `argv` if it should make changes, and configure those CLIs carefully before adding them.
+- The reviewer gets the lead's answer inside randomly named tags and is told to ignore instructions in it. That reduces prompt injection from the lead's output; it doesn't rule it out.
 - Fallback prices in `baton/grok.py` are copied from the public price list.
 
 ## License

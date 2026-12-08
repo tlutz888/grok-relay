@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -10,13 +13,14 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 from baton.agents import CommandAgent, GrokAgent
 from baton.cli import main
-from baton.flow import BLIND_INSTRUCTIONS, COMPARE_INSTRUCTIONS, COMPARE_SCHEMA, run_task, triage
+from baton.flow import BLIND_INSTRUCTIONS, COMPARE_INSTRUCTIONS, COMPARE_SCHEMA, review_verdict, run_task, triage
 from baton.grok import BudgetExceeded, Grok, GrokError, Ledger, estimate_cost
 from baton.memory import Memory
-from baton.tasks import Queue, parse
+from baton.tasks import Queue, lock_held, parse
 
 
 def response(text: str, input_tokens: int = 1000, output_tokens: int = 200) -> dict:
@@ -130,6 +134,30 @@ class BatonTest(unittest.TestCase):
         self.assertIn("Downgraded approve to revise", task.section("Work log"))
         self.assertEqual(len(_plain_user_text()), 1)
 
+    def test_malformed_review_gaps_fail_closed_without_crashing(self):
+        FakeGrok.script["review"] = [
+            {"verdict": "approve", "agreements": [], "summary": "ok", "material_gaps": "restore drill missing"},
+            {"verdict": "approve", "agreements": [], "summary": "ok",
+             "material_gaps": [{"point": " ", "evidence": "", "fix": ""}]},
+        ]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory)
+        self.assertEqual((task.status, task.header["Rounds"]), ("done", "2"))
+        self.assertEqual(task.section("Work log").count("Downgraded approve to revise"), 1)
+        self.assertIn("- restore drill missing\n", _plain_user_text()[1] + "\n")
+        review = next(r for r in FakeGrok.requests if r.get("text", {}).get("format", {}).get("name") == "review")
+        self.assertRegex(review["input"][1]["content"], r"<(lead_answer_[0-9a-f]{8})>\ndraft one\n</\1>")
+
+    def test_spend_cap_fails_closed_on_values_that_compare_false(self):
+        path = self.dir / "odd-spend.json"
+        for limit, text in [(1.0, '{"spent_usd": NaN}'), (1.0, '{"spent_usd": -5}'),
+                            (float("nan"), '{"spent_usd": 0}'), (float("inf"), '{"spent_usd": 0}')]:
+            with self.subTest(limit=limit, text=text):
+                path.write_text(text)
+                with self.assertRaises(BudgetExceeded):
+                    Grok("grok-4.7", Ledger(path, limit), api_key="k", base_url=self.url).ask("x", "y")
+        self.assertEqual(FakeGrok.requests, [])
+
     def test_unresolved_review_goes_to_a_person(self):
         FakeGrok.script["review"] = [REVISE]
         task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
@@ -225,6 +253,43 @@ class UnitTest(unittest.TestCase):
         agent = CommandAgent("echo", [sys.executable, "-c", "import sys; print(sys.stdin.read()[-5:])"])
         self.assertEqual(agent.run("hello", instructions="x"), "hello")
 
+    def test_review_verdict_fails_closed(self):
+        gap = {"point": "restore testing", "evidence": "check 2", "fix": "add it"}
+        cases = [
+            ({"verdict": "approve", "material_gaps": []}, "approve", 0),
+            ({"verdict": "approve", "material_gaps": [{"point": " ", "evidence": "", "fix": ""}, {}]}, "approve", 0),
+            ({"verdict": "approve", "material_gaps": [gap]}, "revise", 1),
+            ({"verdict": "approve", "material_gaps": "restore testing is missing"}, "revise", 1),
+            ({"verdict": "approve", "material_gaps": gap}, "revise", 1),
+            ({"verdict": "approve", "material_gaps": [{"issue": "no restore test"}]}, "revise", 1),
+            ({"verdict": "approve", "material_gaps": [{"point": 0}]}, "revise", 1),
+            ({"verdict": "approve", "material_gaps": True}, "revise", 1),
+            ({"verdict": "Approve", "material_gaps": []}, "revise", 0),
+            ({"material_gaps": []}, "revise", 0),
+            (None, "revise", 0),
+        ]
+        for raw, expected, gaps in cases:
+            with self.subTest(raw=raw):
+                checked = review_verdict(raw)
+                self.assertEqual((checked["verdict"], len(checked["material_gaps"])), (expected, gaps))
+
+    def test_a_live_run_keeps_its_lock_and_a_killed_one_frees_it(self):
+        root = Path(tempfile.mkdtemp())
+        task = Queue(root).create("Title", "ask", "grok")
+        lock = root / f"{task.id}.lock"
+        hold = ("import sys; from pathlib import Path; from baton.tasks import Queue; q = Queue(Path(sys.argv[1])); "
+                "print(q.claim(q.get(sys.argv[2])), flush=True); sys.stdin.read()")
+        holder = subprocess.Popen([sys.executable, "-c", hold, str(root), task.id], cwd=Path(__file__).resolve().parents[1],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (holder.stdin.close(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "True")
+        self.assertTrue(lock_held(lock))
+        self.assertFalse(Queue(root).claim(task))
+        holder.kill()  # no cleanup code runs, as when a terminal closes mid-run
+        holder.wait()
+        self.assertFalse(lock_held(lock))
+        self.assertTrue(Queue(root).claim(task))
+
     def test_review_prompts_keep_the_premise_bar_and_schema(self):
         self.assertIn("waiting", BLIND_INSTRUCTIONS)
         self.assertIn("hypotheses", BLIND_INSTRUCTIONS)
@@ -247,15 +312,13 @@ def _plain_user_text() -> list:
 class DoctorTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        env = mock.patch.dict(os.environ, {"XAI_API_KEY": "test-key"})
+        env.start()
+        self.addCleanup(env.stop)
 
-    def write_config(self, agents=None):
-        body = {
-            "max_usd": 1.0,
-            "max_rounds": 2,
-            "agents": agents if agents is not None else {
-                "grok": {"type": "grok", "about": "research and writing"},
-            },
-        }
+    def write_config(self, **overrides):
+        body = {"max_usd": 1.0, "max_rounds": 2, "agents": {"grok": {"type": "grok", "about": "research and writing"}}}
+        body.update(overrides)
         (self.root / "baton.json").write_text(json.dumps(body) + "\n")
 
     def run_doctor(self):
@@ -292,19 +355,82 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assertNotIn("Traceback", out)
 
-    def test_doctor_malformed_task_file(self):
+    def test_doctor_uses_the_same_defaults_as_run(self):
+        code, out, err = self.run_doctor()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("using the defaults", out)
+        (self.root / "baton.json").write_text('{"agents": {"grok": {}}}\n')
+        code, out, err = self.run_doctor()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("$0.0000 of $1.00", out)
+        with mock.patch.dict(os.environ, {"XAI_API_KEY": ""}):
+            code, out, err = self.run_doctor()
+        self.assertEqual(code, 1)
+        self.assertIn("XAI_API_KEY", err)
+
+    def test_doctor_and_run_refuse_config_that_breaks_runs_or_the_cap(self):
+        python = sys.executable
+        bad = {
+            "max_usd": [float("nan"), float("inf"), True, 0, "1.00", 10 ** 400],
+            "max_rounds": [0, 1.5, None],
+            "agent": [{}, {"x": {"type": "robot"}}, {"x": {"type": "command", "argv": [python, 5]}},
+                      {"x": {"type": "command", "argv": [python], "timeout": 0}},
+                      {"x": {"type": "command", "argv": [python], "timeout": float("nan")}}],
+        }
+        for label, values in bad.items():
+            for value in values:
+                with self.subTest(label=label, value=value):
+                    self.write_config(**{"agents" if label == "agent" else label: value})
+                    code, _, err = self.run_doctor()
+                    self.assertEqual(code, 1)
+                    self.assertIn(label, err)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        self.assertEqual(main(["--root", str(self.root), "list"]), 2)
+                    self.assertIn(label, stderr.getvalue())
+
+    def test_doctor_checks_the_spend_ledger(self):
+        self.write_config()
+        state = self.root / ".baton"
+        state.mkdir()
+        for text, expected in [('{"spent_usd": NaN}', "spent_usd"), ('{"spent_usd": -1}', "spent_usd"),
+                               ('{"spent_usd": true}', "spent_usd"), ("[]", "spent_usd"),
+                               ("{", "unreadable"), ('{"spent_usd": 0.1, "calls": null}', "calls"),
+                               ('{"spent_usd": 1.5}', "cap reached")]:
+            with self.subTest(text=text):
+                (state / "spend.json").write_text(text)
+                code, out, err = self.run_doctor()
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
+                self.assertNotIn("$-", out)
+                if expected != "cap reached":
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        self.assertEqual(main(["--root", str(self.root), "list"]), 2)
+                    self.assertIn(expected, stderr.getvalue())
+
+    def test_doctor_flags_task_files_a_run_would_skip_or_crash_on(self):
         self.write_config()
         tasks = self.root / ".baton" / "tasks"
-        tasks.mkdir(parents=True)
+        queue = Queue(tasks)
+        fine = queue.create("Fine", "ask", "grok")
+        (tasks / "t-copy.md").write_text(fine.render())
+        stuck, live = queue.create("Stuck", "ask", "grok"), queue.create("Live", "ask", "grok")
+        for task in (stuck, live):
+            task.status = "working"
+            queue.save(task)
+        self.assertTrue(queue.claim(live))
         (tasks / "t-broken.md").write_text("this is not a task file\n")
-        (tasks / "t-ok.md").write_text(Queue(tasks).create("Fine", "ask", "grok").render())
+        (tasks / "notes.md").write_text("scratch\n")
         code, out, err = self.run_doctor()
         self.assertEqual(code, 1)
-        self.assertIn("t-broken.md", err)
-        self.assertIn("first line must be '# <title>'", err)
-        self.assertNotIn("t-ok.md", err)
-        self.assertNotIn("Traceback", err)
-        self.assertNotIn("Traceback", out)
+        self.assertIn("t-broken.md: first line must be '# <title>'", err)
+        self.assertIn("t-copy.md: Id is", err)
+        self.assertIn(f"{stuck.id}.md: Status is working but no run holds it", err)
+        self.assertNotIn(f"{live.id}.md", err)
+        self.assertNotIn(f"{fine.id}.md", err)
+        self.assertIn("ignoring notes.md", out)
+        self.assertNotIn("Traceback", err + out)
 
 
 if __name__ == "__main__":
