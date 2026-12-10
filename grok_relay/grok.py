@@ -109,7 +109,7 @@ class Ledger:
         if self.spent_usd >= self.limit_usd:
             raise BudgetExceeded(
                 f"spend cap reached: ${self.spent_usd:.4f} of ${self.limit_usd:.2f}; "
-                "raise max_usd in baton.json to continue"
+                "raise max_usd in grok-relay.json to continue"
             )
 
     def add(self, cost: float) -> None:

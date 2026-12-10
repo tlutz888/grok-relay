@@ -1,4 +1,4 @@
-.baton/
+.grok-relay/
 __pycache__/
 *.pyc
 .env

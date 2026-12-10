@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "baton"
+name = "grok-relay"
 version = "0.1.0"
 description = "A small file-based hand-off queue for AI agents, with Grok as dispatcher and blind-first reviewer"
 readme = "README.md"
@@ -12,7 +12,7 @@ license = {text = "MIT"}
 dependencies = []
 
 [project.scripts]
-baton = "baton.cli:main"
+grok-relay = "grok_relay.cli:main"
 
 [tool.setuptools]
-packages = ["baton"]
+packages = ["grok_relay"]

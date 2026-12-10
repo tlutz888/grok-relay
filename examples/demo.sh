@@ -11,11 +11,11 @@ if [ -z "${XAI_API_KEY:-}" ]; then
   export XAI_API_KEY
 fi
 root=$(mktemp -d)
-python3 -m baton --root "$root" init >/dev/null
-python3 -m baton --root "$root" add "Should I move my side project's CI from GitHub Actions to a self-hosted runner? It runs about 40 builds a month and the repo is public."
-python3 -m baton --root "$root" run
-id=$(ls "$root/.baton/tasks" | sed -n 's/\.md$//p' | head -1)
-python3 -m baton --root "$root" show "$id" > examples/sample-run.md
-python3 -m baton --root "$root" spend
+python3 -m grok_relay --root "$root" init >/dev/null
+python3 -m grok_relay --root "$root" add "Should I move my side project's CI from GitHub Actions to a self-hosted runner? It runs about 40 builds a month and the repo is public."
+python3 -m grok_relay --root "$root" run
+id=$(ls "$root/.grok-relay/tasks" | sed -n 's/\.md$//p' | head -1)
+python3 -m grok_relay --root "$root" show "$id" > examples/sample-run.md
+python3 -m grok_relay --root "$root" spend
 echo "Saved examples/sample-run.md"
 rm -rf "$root"

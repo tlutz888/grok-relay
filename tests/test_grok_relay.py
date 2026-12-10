@@ -15,12 +15,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from baton.agents import CommandAgent, GrokAgent
-from baton.cli import main
-from baton.flow import BLIND_INSTRUCTIONS, COMPARE_INSTRUCTIONS, COMPARE_SCHEMA, review_verdict, run_task, triage
-from baton.grok import BudgetExceeded, Grok, GrokError, Ledger, estimate_cost
-from baton.memory import Memory
-from baton.tasks import Queue, lock_held, parse
+from grok_relay.agents import LEAD_INSTRUCTIONS, CommandAgent, GrokAgent
+from grok_relay.cli import main
+from grok_relay.flow import (BLIND_INSTRUCTIONS, COMPARE_INSTRUCTIONS, COMPARE_SCHEMA, review_verdict, run_task,
+                             strip_preamble, triage, unlinked_source_claims)
+from grok_relay.grok import BudgetExceeded, Grok, GrokError, Ledger, estimate_cost
+from grok_relay.memory import Memory
+from grok_relay.tasks import Queue, lock_held, parse
 
 
 def response(text: str, input_tokens: int = 1000, output_tokens: int = 200) -> dict:
@@ -77,7 +78,7 @@ RUBBER_STAMP = {
 }
 
 
-class BatonTest(unittest.TestCase):
+class GrokRelayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), FakeGrok)
@@ -175,6 +176,60 @@ class BatonTest(unittest.TestCase):
         task = run_task(task, self.queue, self.agents, self.grok, self.memory)
         self.assertEqual((task.status, task.header["Rounds"]), ("done", "1"))
         self.assertEqual(len(FakeGrok.requests), 2)
+
+    def test_planning_preamble_stays_out_of_the_result(self):
+        # Dec 8 test run: the lead opened with "I'll compare ... and check current pricing",
+        # and that line landed in the task's Result.
+        FakeGrok.script["triage"] = [dict(TRIAGE, review="none")]
+        FakeGrok.script["plain"] = ["I'll compare both tools and check current pricing.\n\n**Pick B.** Restores are tested."]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory)
+        saved = self.queue.get(task.id)
+        self.assertEqual(saved.section("Result"), "**Pick B.** Restores are tested.")
+        self.assertIn("Left the opening line out of the answer: I'll compare both tools", saved.section("Work log"))
+        for whole in ["I'll need your OS version to answer this.",
+                      "I'll keep this short. Pick B: restores are tested.\n\nDetails follow."]:
+            self.assertEqual(strip_preamble(whole), whole.strip())
+        self.assertIn("no opening line", LEAD_INSTRUCTIONS)
+
+    def test_an_unlinked_source_check_claim_blocks_approval(self):
+        # Dec 8 test run: a lead with no web access wrote "Checked against GitHub's docs on
+        # 2026-12-08" and the reviewer approved it. The claim is now a material gap.
+        FakeGrok.script["plain"] = ["Pick B.\n\nChecked against the vendor\u2019s docs on 2026-12-08."]
+        FakeGrok.script["review"] = [APPROVE]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory, max_rounds=2)
+        self.assertEqual((task.status, task.header["Rounds"]), ("needs-human", "2"))
+        self.assertIn("Says it checked a source no one here can confirm", _plain_user_text()[1])
+        # A Grok API lead can't open pages, so adding a link doesn't clear the gap.
+        FakeGrok.requests = []
+        FakeGrok.script["plain"] = ["Pick B.\n\nChecked against https://example.com/docs on 2026-12-08."]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory, max_rounds=1)
+        self.assertEqual(task.status, "needs-human")
+        # Dropping the claim in round 2 lets the same approval through.
+        FakeGrok.requests = []
+        FakeGrok.script["plain"] = ["Pick B.\n\nChecked against the vendor's docs on 2026-12-08.",
+                                    "Pick B. Pricing is from memory, not checked today."]
+        task = triage("Which backup tool should I use?", self.grok, self.agents, self.queue, self.memory)
+        task = run_task(task, self.queue, self.agents, self.grok, self.memory, max_rounds=2)
+        self.assertEqual((task.status, task.header["Rounds"]), ("done", "2"))
+
+    def test_source_claim_detector(self):
+        flagged = ["Checked against GitHub\u2019s docs on 2026-12-08.", "I verified the pricing page today.",
+                   "These numbers were double-checked against the billing page."]
+        fine = ["Per GitHub's docs, public repos are free.", "I couldn't check the pricing page.",
+                "I have not verified the docs.", "I checked your config and it looks fine.",
+                "I verified the pricing page: https://example.com/pricing"]
+        for line in flagged:
+            self.assertEqual(unlinked_source_claims(line), [line], line)
+        for line in fine:
+            self.assertEqual(unlinked_source_claims(line), [], line)
+        # A link doesn't excuse an agent with no web tools: it can make up the link too.
+        linked = "I verified the pricing page: https://example.com/pricing"
+        self.assertEqual(unlinked_source_claims(linked, trust_links=False), [linked])
+        self.assertIn("from memory", BLIND_INSTRUCTIONS)
+        self.assertIn("without linking it is a material gap", COMPARE_INSTRUCTIONS)
 
     def test_spend_cap_stops_calls_and_persists(self):
         ledger = Ledger(self.dir / "cap.json", 0.001)
@@ -277,7 +332,7 @@ class UnitTest(unittest.TestCase):
         root = Path(tempfile.mkdtemp())
         task = Queue(root).create("Title", "ask", "grok")
         lock = root / f"{task.id}.lock"
-        hold = ("import sys; from pathlib import Path; from baton.tasks import Queue; q = Queue(Path(sys.argv[1])); "
+        hold = ("import sys; from pathlib import Path; from grok_relay.tasks import Queue; q = Queue(Path(sys.argv[1])); "
                 "print(q.claim(q.get(sys.argv[2])), flush=True); sys.stdin.read()")
         holder = subprocess.Popen([sys.executable, "-c", hold, str(root), task.id], cwd=Path(__file__).resolve().parents[1],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -319,7 +374,7 @@ class DoctorTest(unittest.TestCase):
     def write_config(self, **overrides):
         body = {"max_usd": 1.0, "max_rounds": 2, "agents": {"grok": {"type": "grok", "about": "research and writing"}}}
         body.update(overrides)
-        (self.root / "baton.json").write_text(json.dumps(body) + "\n")
+        (self.root / "grok-relay.json").write_text(json.dumps(body) + "\n")
 
     def run_doctor(self):
         out, err = io.StringIO(), io.StringIO()
@@ -332,25 +387,25 @@ class DoctorTest(unittest.TestCase):
             "grok": {"type": "grok", "about": "research and writing"},
             "local": {"type": "command", "argv": [sys.executable, "-c"], "about": "local python"},
         })
-        state = self.root / ".baton"
+        state = self.root / ".grok-relay"
         state.mkdir()
         (state / "spend.json").write_text(json.dumps({"spent_usd": 0.25, "calls": 4}) + "\n")
         Queue(state / "tasks").create("Compare backup windows", "Pick a window for a nightly job.", "grok")
         code, out, err = self.run_doctor()
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
-        self.assertIn("baton doctor: ok", out)
+        self.assertIn("grok-relay doctor: ok", out)
         self.assertIn("$0.2500 of $1.00 ($0.7500 remaining)", out)
         self.assertNotIn("Traceback", out)
 
     def test_doctor_missing_command_binary(self):
         self.write_config(agents={
             "grok": {"type": "grok", "about": "research and writing"},
-            "ghost": {"type": "command", "argv": ["baton-doctor-missing-bin"], "about": "missing CLI"},
+            "ghost": {"type": "command", "argv": ["grok-relay-doctor-missing-bin"], "about": "missing CLI"},
         })
         code, out, err = self.run_doctor()
         self.assertEqual(code, 1)
-        self.assertIn("baton-doctor-missing-bin", err)
+        self.assertIn("grok-relay-doctor-missing-bin", err)
         self.assertIn("not found on PATH", err)
         self.assertNotIn("Traceback", err)
         self.assertNotIn("Traceback", out)
@@ -359,7 +414,7 @@ class DoctorTest(unittest.TestCase):
         code, out, err = self.run_doctor()
         self.assertEqual((code, err), (0, ""))
         self.assertIn("using the defaults", out)
-        (self.root / "baton.json").write_text('{"agents": {"grok": {}}}\n')
+        (self.root / "grok-relay.json").write_text('{"agents": {"grok": {}}}\n')
         code, out, err = self.run_doctor()
         self.assertEqual((code, err), (0, ""))
         self.assertIn("$0.0000 of $1.00", out)
@@ -391,7 +446,7 @@ class DoctorTest(unittest.TestCase):
 
     def test_doctor_checks_the_spend_ledger(self):
         self.write_config()
-        state = self.root / ".baton"
+        state = self.root / ".grok-relay"
         state.mkdir()
         for text, expected in [('{"spent_usd": NaN}', "spent_usd"), ('{"spent_usd": -1}', "spent_usd"),
                                ('{"spent_usd": true}', "spent_usd"), ("[]", "spent_usd"),
@@ -411,7 +466,7 @@ class DoctorTest(unittest.TestCase):
 
     def test_doctor_flags_task_files_a_run_would_skip_or_crash_on(self):
         self.write_config()
-        tasks = self.root / ".baton" / "tasks"
+        tasks = self.root / ".grok-relay" / "tasks"
         queue = Queue(tasks)
         fine = queue.create("Fine", "ask", "grok")
         (tasks / "t-copy.md").write_text(fine.render())

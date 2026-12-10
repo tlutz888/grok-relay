@@ -133,7 +133,7 @@ class Queue:
             try:
                 tasks.append(parse(path.read_text(), path))
             except ValueError as exc:
-                print(f"baton: skipping {path.name}: {exc}", file=sys.stderr)
+                print(f"grok-relay: skipping {path.name}: {exc}", file=sys.stderr)
         return tasks
 
     def claim(self, task: Task) -> bool:

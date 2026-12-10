@@ -8,8 +8,11 @@ from .grok import Grok
 
 LEAD_INSTRUCTIONS = (
     "You are the lead agent on one task from a shared queue. Do the task and return the "
-    "finished answer, not a plan to do it. Meet every acceptance check, say plainly what "
-    "you could not verify, and keep the answer as short as the task allows."
+    "finished answer, not a plan to do it: start with the answer itself, with no opening "
+    "line about what you will do. Meet every acceptance check, say plainly what you could "
+    "not verify, and keep the answer as short as the task allows. Say you checked, read or "
+    "confirmed a source only if you opened it during this task, and link it when you do; "
+    "otherwise say that a fact which may have changed is from memory."
 )
 
 

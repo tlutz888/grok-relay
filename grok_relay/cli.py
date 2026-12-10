@@ -1,4 +1,4 @@
-"""baton: a small file-based hand-off queue with Grok as dispatcher and reviewer."""
+"""grok-relay: a small file-based hand-off queue with Grok as dispatcher and reviewer."""
 from __future__ import annotations
 
 import argparse
@@ -29,16 +29,16 @@ class ConfigError(ValueError):
 
 
 def read_config(root: Path) -> dict:
-    """baton.json laid over the defaults. load() and doctor() check the same merged config."""
+    """grok-relay.json laid over the defaults. load() and doctor() check the same merged config."""
     config = dict(DEFAULT_CONFIG)
-    path = root / "baton.json"
+    path = root / "grok-relay.json"
     if path.exists():
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError) as exc:
-            raise ConfigError(f"baton.json is unreadable: {exc}") from None
+            raise ConfigError(f"grok-relay.json is unreadable: {exc}") from None
         if not isinstance(data, dict):
-            raise ConfigError("baton.json must be a JSON object")
+            raise ConfigError("grok-relay.json must be a JSON object")
         config.update(data)
     return config
 
@@ -46,15 +46,15 @@ def read_config(root: Path) -> dict:
 def config_issues(config: dict, check_programs: bool = False) -> List[str]:
     issues = []
     if _positive(config.get("max_usd")) is None:
-        issues.append(f"baton.json: max_usd must be a finite number above 0 (got {config.get('max_usd')!r})")
+        issues.append(f"grok-relay.json: max_usd must be a finite number above 0 (got {config.get('max_usd')!r})")
     if _rounds(config.get("max_rounds")) is None:
-        issues.append(f"baton.json: max_rounds must be a whole number >= 1 (got {config.get('max_rounds')!r})")
+        issues.append(f"grok-relay.json: max_rounds must be a whole number >= 1 (got {config.get('max_rounds')!r})")
     for key in ("model", "critic_model"):
         if not isinstance(config.get(key), str) or not config[key].strip():
-            issues.append(f"baton.json: {key} must be a model name (got {config.get(key)!r})")
+            issues.append(f"grok-relay.json: {key} must be a model name (got {config.get(key)!r})")
     agents = config.get("agents")
     if not isinstance(agents, dict) or not agents:
-        return issues + ["baton.json: agents must be a non-empty object of agent specs"]
+        return issues + ["grok-relay.json: agents must be a non-empty object of agent specs"]
     for name, spec in agents.items():
         where = f"agent {name!r}"
         if not isinstance(spec, dict):
@@ -83,7 +83,7 @@ def load(root: Path):
     issues = config_issues(config)
     if issues:
         raise ConfigError("; ".join(issues))
-    state = root / ".baton"
+    state = root / ".grok-relay"
     ledger = Ledger(state / "spend.json", float(config["max_usd"]))
     grok = Grok(config["model"], ledger)
     critic = grok if config["critic_model"] == config["model"] else Grok(config["critic_model"], ledger)
@@ -112,8 +112,8 @@ def doctor(root: Path) -> int:
     """Preflight with no API calls. Prints spend, and returns 1 when a check fails."""
     issues: List[str] = []
     limit = None
-    if not (root / "baton.json").exists():
-        print(f"baton doctor: no baton.json in {root}; using the defaults")
+    if not (root / "grok-relay.json").exists():
+        print(f"grok-relay doctor: no grok-relay.json in {root}; using the defaults")
     try:
         config = read_config(root)
     except ConfigError as exc:
@@ -123,13 +123,13 @@ def doctor(root: Path) -> int:
         limit = _positive(config.get("max_usd"))
     if not os.environ.get("XAI_API_KEY", "").strip():
         issues.append("XAI_API_KEY is not set; add and run need it")
-    issues += _task_issues(root / ".baton" / "tasks")
-    issues += _spend_issues(root / ".baton" / "spend.json", limit)
+    issues += _task_issues(root / ".grok-relay" / "tasks")
+    issues += _spend_issues(root / ".grok-relay" / "spend.json", limit)
     if issues:
         for item in issues:
-            print(f"baton doctor: {item}", file=sys.stderr)
+            print(f"grok-relay doctor: {item}", file=sys.stderr)
         return 1
-    print("baton doctor: ok")
+    print("grok-relay doctor: ok")
     return 0
 
 
@@ -139,7 +139,7 @@ def _task_issues(folder: Path) -> List[str]:
     issues = []
     for path in sorted(folder.glob("*.md")):
         if not path.name.startswith("t-"):
-            print(f"baton doctor: ignoring {path.name}; task files are named t-*.md")
+            print(f"grok-relay doctor: ignoring {path.name}; task files are named t-*.md")
             continue
         try:
             task = parse(path.read_text(), path)
@@ -166,16 +166,16 @@ def _spend_issues(path: Path, limit) -> List[str]:
         return []
     if spent >= limit:
         print(f"spend: ${spent:.4f} of ${limit:.2f} (cap reached)")
-        return ["spend cap reached; raise max_usd in baton.json to make more calls"]
+        return ["spend cap reached; raise max_usd in grok-relay.json to make more calls"]
     print(f"spend: ${spent:.4f} of ${limit:.2f} (${limit - spent:.4f} remaining)")
     return []
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="baton", description=__doc__)
+    parser = argparse.ArgumentParser(prog="grok-relay", description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="project folder (default: current)")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="write a starter baton.json")
+    sub.add_parser("init", help="write a starter grok-relay.json")
     add = sub.add_parser("add", help="triage a request into a task (one Grok call)")
     add.add_argument("request")
     run = sub.add_parser("run", help="run open tasks")
@@ -195,7 +195,7 @@ def main(argv=None) -> int:
         return doctor(root)
 
     if args.command == "init":
-        path = root / "baton.json"
+        path = root / "grok-relay.json"
         if path.exists():
             print(f"{path} already exists", file=sys.stderr)
             return 1
@@ -207,7 +207,7 @@ def main(argv=None) -> int:
     try:
         config, queue, memory, grok, critic, agents, about, ledger = load(root)
     except (ConfigError, GrokError) as exc:
-        print(f"baton: {exc}", file=sys.stderr)
+        print(f"grok-relay: {exc}", file=sys.stderr)
         return 2
     try:
         if args.command == "add":
@@ -231,7 +231,7 @@ def main(argv=None) -> int:
         elif args.command == "spend":
             print(f"${ledger.spent_usd:.4f} of ${ledger.limit_usd:.2f} cap over {ledger.calls} calls")
     except GrokError as exc:
-        print(f"baton: {exc}", file=sys.stderr)
+        print(f"grok-relay: {exc}", file=sys.stderr)
         return 2
     return 0
 
