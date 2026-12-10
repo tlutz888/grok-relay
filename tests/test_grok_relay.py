@@ -187,6 +187,8 @@ class GrokRelayTest(unittest.TestCase):
         saved = self.queue.get(task.id)
         self.assertEqual(saved.section("Result"), "**Pick B.** Restores are tested.")
         self.assertIn("Left the opening line out of the answer: I'll compare both tools", saved.section("Work log"))
+        # Models often type the apostrophe as a curly quote.
+        self.assertEqual(strip_preamble("I\u2019ll check current pricing first.\n\n**Pick B.**"), "**Pick B.**")
         for whole in ["I'll need your OS version to answer this.",
                       "I'll keep this short. Pick B: restores are tested.\n\nDetails follow."]:
             self.assertEqual(strip_preamble(whole), whole.strip())

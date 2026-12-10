@@ -214,7 +214,7 @@ def run_task(task: Task, queue: Queue, agents: Dict[str, Agent], critic: Grok, m
         queue.release(task)
 
 
-_PREAMBLE = re.compile(r"^(?:i'll|i will|i'm going to|let me|first,? i'll)\b", re.IGNORECASE)
+_PREAMBLE = re.compile(r"^(?:i['\u2019]ll|i will|i['\u2019]m going to|let me|first,? i['\u2019]ll)\b", re.IGNORECASE)
 _SOURCE_CHECK = re.compile(
     r"\b(?:checked|verified|confirmed|looked up|cross-checked|double-checked)\b[^\n]{0,80}?"
     r"\b(?:docs?|documentation|pricing|page|site|website|guidance|changelog|release notes|sources?)\b",

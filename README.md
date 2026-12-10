@@ -82,6 +82,7 @@ The tests run against a local fake of the Responses API, so they need no key and
 - Memory matching is word overlap, not embeddings. It's simple and predictable, and it misses synonyms.
 - Command agents run with whatever permissions their own CLI gives them, and with no terminal attached they can't stop to ask before editing a file. Put the CLI's own permission flags in `argv` if it should make changes, and configure those CLIs carefully before adding them.
 - The reviewer gets the lead's answer inside randomly named tags and is told to ignore instructions in it. That reduces prompt injection from the lead's output; it doesn't rule it out.
+- The planning-line and source-claim checks are pattern matches on common phrasings ("I'll check...", "Checked against the docs"). They back up the instructions and miss unusual wording; the work log always keeps the lead's full answer.
 - Fallback prices in `grok_relay/grok.py` are copied from the public price list.
 
 ## License
