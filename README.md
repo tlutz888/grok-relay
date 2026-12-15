@@ -1,8 +1,14 @@
 # grok-relay
 
+[![tests](https://github.com/tlutz888/grok-relay/actions/workflows/tests.yml/badge.svg)](https://github.com/tlutz888/grok-relay/actions/workflows/tests.yml)
+
 A small, file-based hand-off queue for AI agents. Grok triages each request into a task, picks an agent to lead it, and reviews the result **blind-first**: the reviewer writes its own answer before the lead's answer exists, then compares the two.
 
 It's about 1,100 lines of standard-library Python, with no dependencies and no server. The queue is a folder of Markdown files that any agent or person can read and edit.
+
+**See a real run:** [examples/sample-run-grok-build.md](examples/sample-run-grok-build.md) is one task from triage through blind review to done, unedited.
+
+**What has run so far:** live runs have gone through the Grok Build CLI on a Grok subscription ([how](examples/grok_build_backend.py)). The direct API path (structured outputs, spend cap) is covered by the tests against a local fake of the API, but hasn't yet been run with a real key.
 
 ## Why
 
@@ -18,15 +24,15 @@ Shared memory is the fourth piece. It's one dated fact per key, and the newest f
 
 ```
 request ──► Grok triage (structured output)
-              │  title, owner, review: none|blind, acceptance checks, memory facts
-              ▼
+               │  title, owner, review: none|blind, acceptance checks, memory facts
+               ▼
         .grok-relay/tasks/t-YYYYMMDD-xxxxxx.md   (Status: open)
-              │
-grok-relay run├─ review: blind ─► Grok writes its own answer   (logged first)
-              ├─ lead agent answers (Grok, Claude Code, Codex, Grok CLI, any CLI)
-              └─ review: blind ─► Grok compares ─► approve ─► done
-                                                └► revise ─► lead again (max_rounds)
-                                                             └► needs-human
+               │
+grok-relay run ├─ review: blind ─► Grok writes its own answer   (logged first)
+               ├─ lead agent answers (Grok, Claude Code, Codex, Grok CLI, any CLI)
+               └─ review: blind ─► Grok compares ─► approve ─► done
+                                                 └► revise ─► lead again (max_rounds)
+                                                           └► needs-human
 ```
 
 Grok calls use the [Responses API](https://docs.grok.com/developers/rest-api-reference/inference/responses) with JSON-schema structured outputs for triage and review, and `store: false`, so prompts aren't retained for later retrieval. Command-line agents get the prompt on stdin, so it never shows up in the process list. Workers take a lock file per task and re-read the task after locking, so two `grok-relay run` processes never run the same task. The lock is an OS file lock (`flock`), so a long run keeps it and the OS frees it the moment a run is killed.
@@ -34,7 +40,7 @@ Grok calls use the [Responses API](https://docs.grok.com/developers/rest-api-ref
 ## Quick start
 
 ```bash
-git clone <this repo> && cd grok-relay
+git clone https://github.com/tlutz888/grok-relay.git && cd grok-relay
 export XAI_API_KEY=...          # from the Grok API console
 python3 -m grok_relay init           # writes grok-relay.json (Grok only, $1.00 spend cap)
 python3 -m grok_relay doctor         # config, binaries, task files, spend; no API calls
@@ -45,7 +51,7 @@ python3 -m grok_relay show <task-id>
 python3 -m grok_relay spend
 ```
 
-`examples/demo.sh` does the same in a temporary folder and saves the finished task file to `examples/sample-run.md`.
+`examples/demo.sh` does the same in a temporary folder and, when you run it with a key, writes the finished task file to `examples/sample-run.md`.
 
 No API key? `examples/grok_build_backend.py` runs the same commands through the Grok Build CLI (`grok -p`) on your Grok subscription. Each call runs in an empty temporary folder with no shell, web, X search or edit tools, and with the Claude Code and Cursor compatibility layers switched off, so your own hooks and instructions stay out of the prompt. `examples/sample-run-grok-build.md` is one such run, unedited. Its cost lines read $0.0000 because those calls draw on the subscription, not API credit.
 
